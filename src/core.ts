@@ -1,4 +1,4 @@
-import { Awaitable, Context, Dict, h, Universal } from 'koishi'
+import { Awaitable, Bot, Context, Dict, h, Universal } from 'koishi'
 import { RuleSource, RuleTarget, Config } from './config'
 
 declare module 'koishi' {
@@ -19,6 +19,22 @@ interface Sent {
 }
 
 type Visitor<S> = Dict<h.Transformer<S>> | h.Visit<Awaitable<boolean | h.Fragment>, S>
+
+
+interface MatrixBridge {
+  isVirtualUser?(userId: string): boolean
+  sendAs?(channelId: string, content: h[], author: {
+    platform: string
+    selfId: string
+    userId: string
+    name?: string
+    avatar?: string
+  }): Promise<string[] | undefined>
+}
+
+function matrixBridge(bot: Bot): MatrixBridge | undefined {
+  if (bot?.platform === 'matrix') return bot as Bot & MatrixBridge
+}
 
 // Some adapters emit opaque message or channel identifiers longer than 64 chars.
 const IDENTIFIER_TYPE = 'string(255)'
@@ -103,6 +119,8 @@ export function apply(ctx: Context, config: Config) {
     listened.on('message-created', async (session) => {
       const { event, sid } = session
 
+      const sourceBridge = matrixBridge(session.bot)
+      if (sourceBridge?.isVirtualUser?.(session.userId)) return
       if (session.platform === 'discord' && session.userId === session.selfId) {
         return
       }
@@ -132,7 +150,7 @@ export function apply(ctx: Context, config: Config) {
             logger.debug('cannot fetch quoted message: %s', error)
           }
         }
-        quoteIsSelf = event.selfId === quoteUser?.id
+        quoteIsSelf = event.selfId === quoteUser?.id || !!sourceBridge?.isVirtualUser?.(quoteUser?.id)
         if (quote.id && (quoteIsSelf || !quoteUser?.id)) {
           rows = await ctx.database.get('myrtus_forward_sent', {
             to: quote.id,
@@ -291,7 +309,19 @@ export function apply(ctx: Context, config: Config) {
         }
 
         try {
-          const messageIds = await bot.sendMessage(target.channelId, payload)
+          const targetBridge = target.simulateOriginal ? matrixBridge(bot) : undefined
+          let messageIds: string[] | undefined
+          if (targetBridge?.sendAs && event.user?.id) {
+            const virtualPayload = prefix ? payload.filter(element => element !== prefix) : payload
+            messageIds = await targetBridge.sendAs(target.channelId, virtualPayload, {
+              platform: event.platform,
+              selfId: event.selfId,
+              userId: event.user.id,
+              name: session.username,
+              avatar: event.user.avatar,
+            })
+          }
+          messageIds ??= await bot.sendMessage(target.channelId, payload)
           for (const msgId of messageIds) {
             sent.push({
               from: event.message.id,
@@ -309,7 +339,7 @@ export function apply(ctx: Context, config: Config) {
       }
 
       if (sent.length !== 0) {
-        ctx.database.upsert('myrtus_forward_sent', sent)
+        await ctx.database.upsert('myrtus_forward_sent', sent)
       }
     })
   }
